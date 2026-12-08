@@ -15204,6 +15204,7 @@ impl<'a> Lower<'a> {
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
             let mut retry_why: Option<Why> = None;
+            let mut defer_phi = false;
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -15259,10 +15260,16 @@ impl<'a> Lower<'a> {
                             && matches!(st.exits[q], LaneExit::Branch { when, .. }
                                 if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
                         if per_lane {
-                            for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
-                                need(other);
+                            if retries.is_empty() {
+                                for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
+                                    need(other);
+                                }
+                                return Err(Stop::Retry(vec![(phi.value, LANE_MASK)]));
                             }
-                            retry_why = Some(LANE_MASK);
+                            // Earlier phis already queued retries in this round; defer this
+                            // join to the next round so `NEEDS` is never widened alongside
+                            // unrelated failing phis.
+                            defer_phi = true;
                             break;
                         }
                         match self.scc_some(arg) {
@@ -15303,6 +15310,9 @@ impl<'a> Lower<'a> {
                     }
                 };
                 incoming.push((x, qb));
+            }
+            if defer_phi {
+                continue;
             }
             if let Some(why) = retry_why {
                 self.vals.insert(phi.value, Val::Missing(why));
