@@ -123,9 +123,30 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES` on, in
 /// the switch words of `larp_core::switch`: `set LARP_CARD_TIMES=0 && ...`
 /// stores `"0 "`, which is off).
+/// Whether `LARP_CARD_TIMES` is enabled. Cached in a relaxed [`AtomicU8`]
+/// (`0` = uninitialized, `1` = off, `2` = on) so the hot-path check inlines
+/// to a single relaxed byte load across codegen units.
+#[inline]
 pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    cached_flag(&STATE, || larp_core::switch::on("LARP_CARD_TIMES"))
+}
+
+#[inline]
+fn cached_flag(state: &AtomicU8, init: impl FnOnce() -> bool) -> bool {
+    match state.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_flag(state, init),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_flag(state: &AtomicU8, init: impl FnOnce() -> bool) -> bool {
+    let on = init();
+    state.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -1302,5 +1323,34 @@ mod owner_landed_tests {
         for name in [REFUSED, UNSENT, UNLANDED] {
             assert!(summed(name).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn cached_times_flag_initializes_once_for_off_and_on() {
+        let off = AtomicU8::new(0);
+        let mut calls = 0u32;
+        assert!(!super::cached_flag(&off, || {
+            calls += 1;
+            false
+        }));
+        assert!(!super::cached_flag(&off, || {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 1);
+        assert_eq!(off.load(Ordering::Relaxed), 1);
+
+        let on = AtomicU8::new(0);
+        let mut on_calls = 0u32;
+        assert!(super::cached_flag(&on, || {
+            on_calls += 1;
+            true
+        }));
+        assert!(super::cached_flag(&on, || {
+            on_calls += 1;
+            false
+        }));
+        assert_eq!(on_calls, 1);
+        assert_eq!(on.load(Ordering::Relaxed), 2);
     }
 }
