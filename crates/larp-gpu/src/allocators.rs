@@ -59,6 +59,10 @@ impl<T> Home<T> {
         item
     }
 
+    fn has_free(&self, kind: usize) -> bool {
+        !self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].is_empty()
+    }
+
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
         let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
@@ -233,12 +237,58 @@ mod tests {
         drop(home);
         assert!(weak.upgrade().is_none());
     }
+
+    #[test]
+    fn plan_let_go_resets_offloads_all_when_home_has_free_or_other_kind() {
+        use super::plan_let_go_resets;
+
+        // Steady state: Home already has a reset allocator for this kind -> offload all.
+        let (inline, offloaded) = plan_let_go_resets(vec![1u32, 2, 3], true, true);
+        assert_eq!(inline, None);
+        assert_eq!(offloaded, vec![1, 2, 3]);
+
+        // Cold/empty Home for the needed kind -> reset one inline so take() reuses it,
+        // offload the remaining idle allocators.
+        let (inline, offloaded) = plan_let_go_resets(vec![10u32, 20, 30], false, true);
+        assert_eq!(inline, Some(30));
+        assert_eq!(offloaded, vec![10, 20]);
+
+        // Empty Home for the OTHER kind (e.g. COPY when opening DIRECT) -> offload all.
+        let (inline, offloaded) = plan_let_go_resets(vec![7u32, 8], false, false);
+        assert_eq!(inline, None);
+        assert_eq!(offloaded, vec![7, 8]);
+    }
+}
+
+/// Wrapper sent to `larp-reaper` via [`crate::host::reap_now`] so an idle
+/// allocator is reset (`ID3D12CommandAllocator::Reset`) and returned to its
+/// owning thread's [`Home`] pool off the submit/recording thread.
+struct DeferredReset(Option<Arc<Pooled>>);
+
+impl Drop for DeferredReset {
+    fn drop(&mut self) {
+        if let Some(pooled) = self.0.take() {
+            free(pooled);
+        }
+    }
+}
+
+/// Partitions a kind's idle (`leases == 0`) allocators at frame rollover:
+/// - If the caller is about to open a list of this kind (`need_kind`) and its
+///   [`Home`] pool is currently empty (`!has_free`), keep one allocator to
+///   reset inline so the immediate `take()` reuses it without calling
+///   `CreateCommandAllocator`.
+/// - Offload every remaining allocator (and all allocators when `has_free` is
+///   already true or this is the other kind) to `larp-reaper`.
+fn plan_let_go_resets<T>(mut idle: Vec<T>, has_free: bool, need_kind: bool) -> (Option<T>, Vec<T>) {
+    let inline = if need_kind && !has_free { idle.pop() } else { None };
+    (inline, idle)
 }
 
 impl Taken {
-    /// The frame moved on (or the thread ends): its allocators take no
-    /// more lists, and those with no lease out are reset.
-    fn let_go(&mut self) {
+    /// Thread exit: its allocators take no more lists, and those with no lease
+    /// out are reset synchronously before `home` drains.
+    fn let_go_sync(&mut self) {
         for kind in &mut self.by_kind {
             drain_preserving_capacity(kind, |pooled| {
                 let mut state = lock(&pooled);
@@ -250,11 +300,42 @@ impl Taken {
             });
         }
     }
+
+    /// Frame rollover on a live thread: mark all taken allocators untaken,
+    /// reset at most one inline only if `home` has no free allocator for
+    /// `needed_kind`, and offload every other idle (`leases == 0`) allocator
+    /// reset to `larp-reaper`.
+    fn let_go_offloaded(&mut self, needed_kind: usize) {
+        let mut to_reap: Vec<DeferredReset> = Vec::new();
+        for (k, allocs) in self.by_kind.iter_mut().enumerate() {
+            let mut idle: Vec<Arc<Pooled>> = Vec::new();
+            drain_preserving_capacity(allocs, |pooled| {
+                let mut state = lock(&pooled);
+                state.taken = false;
+                if state.leases == 0 {
+                    drop(state);
+                    idle.push(pooled);
+                }
+            });
+            if idle.is_empty() {
+                continue;
+            }
+            let has_free = self.home.as_ref().is_some_and(|h| h.has_free(k));
+            let (inline, offloaded) = plan_let_go_resets(idle, has_free, k == needed_kind);
+            if let Some(pooled) = inline {
+                free(pooled);
+            }
+            to_reap.extend(offloaded.into_iter().map(|p| DeferredReset(Some(p))));
+        }
+        if !to_reap.is_empty() {
+            crate::host::reap_now(0, to_reap);
+        }
+    }
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
-        self.let_go();
+        self.let_go_sync();
         if let Some(home) = self.home.take() {
             drop(home.drain_all(&FREE_COUNT));
         }
@@ -279,7 +360,7 @@ fn open_with<T>(
         .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
             let mut taken = taken.borrow_mut();
             if taken.frame != frame {
-                taken.let_go();
+                taken.let_go_offloaded(kind);
                 taken.frame = frame;
             }
             let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
